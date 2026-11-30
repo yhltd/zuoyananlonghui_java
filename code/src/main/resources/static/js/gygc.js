@@ -97,7 +97,9 @@ $(document).ready(function() {
 
     document.getElementById('printBtn').addEventListener('click', function() {
         const selectedSize = document.getElementById('printSize').value;
-        printWithQRCode(selectedSize);
+        // 读取页面填充模式下拉（compact=不铺满-默认 / fill=铺满页面-原效果）
+        const fillMode = document.getElementById('fillMode') ? document.getElementById('fillMode').value : 'fill';
+        printWithQRCode(selectedSize, fillMode);
        saveProcessData();
     });
 
@@ -1241,7 +1243,8 @@ function loadDropdownData() {
 
 
 // 打印函数
-function printWithQRCode(selectedSize = 'A4') {
+// fillMode: 'compact'=不铺满（数据几行打几行，默认）/ 'fill'=铺满页面（保留原有补空行效果）
+function printWithQRCode(selectedSize = 'A4', fillMode = 'compact') {
     // 直接从全局变量获取htid
     const htid = window.currentHtid;
 
@@ -1266,7 +1269,7 @@ function printWithQRCode(selectedSize = 'A4') {
     }, false, '', function(res) {
         if (res.code == 200 && res.data?.qrCodeImage) {
             // 构建打印页面的HTML内容
-            const printContent = generatePrintContent(res.data.qrCodeImage, htid, selectedSize);
+            const printContent = generatePrintContent(res.data.qrCodeImage, htid, selectedSize, fillMode);
 
             // 打开新的打印窗口并写入内容
             const printWindow = window.open('', '_blank', 'width=900,height=600');
@@ -1286,7 +1289,7 @@ function printWithQRCode(selectedSize = 'A4') {
         } else {
             swal.close();
             // 如果没有二维码，也生成普通打印页面
-            const printContent = generatePrintContent(null, htid, selectedSize);
+            const printContent = generatePrintContent(null, htid, selectedSize, fillMode);
             const printWindow = window.open('', '_blank', 'width=900,height=600');
             printWindow.document.write(printContent);
             printWindow.document.close();
@@ -1659,8 +1662,46 @@ function printWithQRCode(selectedSize = 'A4') {
 // </html>`;
 // }
 
+// ==================== 动态行数计算 ====================
+// 按纸张几何动态计算每页可容纳的工序行数（替代原来写死的 A4=22 / A5=6）
+// 推导依据：generatePagedPrintHTML 中的打印CSS（@page margin:15mm 及各区块尺寸）
+//   每页行数 = floor((纸张高度 - 打印边距×2 - 固定区块高 - 表头行 - 安全余量) / 单行高度)
+// 内容多时按该行数自动分页；内容少时由原有补行逻辑填满整页，版面保持规整。
+// 已按原固定值校准：A4 竖版算出 22、A5 横版算出 6，与历史打印效果一致。
+// 注意：若后续调整打印CSS中标题/表头/签名区的尺寸，请同步修改此处参数
+function calcRowsPerPage(selectedSize) {
+    var pageHeight;      // 纸张高度(mm)
+    var rowHeight;       // 工序表单行高度(mm，含边框，与打印CSS的行高一致)
+    var fixedHeight;     // 主标题 + 信息表头 + 签名行 + 工序表表头行 的合计占高(mm)
+
+    if (selectedSize === 'A5') {
+        // A5横版(148mm)：主标题约13.6 + 信息表头约29.5 + 签名行约8.3 + 表头行8.3
+        pageHeight = 148;
+        rowHeight = 8.3;
+        fixedHeight = 59.8;
+    } else {
+        // A4竖版(297mm)：主标题约22.6 + 信息表头约22.5 + 签名行约9 + 表头行9.3
+        pageHeight = 297;
+        rowHeight = 9.3;
+        fixedHeight = 61.3;
+    }
+
+    var printMargin = 15;   // @page margin 四边各15mm
+    var safety = selectedSize === 'A5' ? 2 : 1; // 安全余量，防止毫米级误差导致内容溢出被裁切
+
+    var available = pageHeight - printMargin * 2 - fixedHeight - safety;
+    var rows = Math.floor(available / rowHeight);
+
+    // 兜底：参数异常时退回原固定值，保证打印功能始终可用
+    if (!isFinite(rows) || rows < 1) {
+        rows = selectedSize === 'A5' ? 6 : 22;
+    }
+    return rows;
+}
+
 // 生成打印页面内容的函数（分页版）
-function generatePrintContent(qrCodeImageBase64, htid, selectedSize) {
+// fillMode: 'compact'=不铺满（数据几行打几行，默认）/ 'fill'=铺满页面（保留原有补空行效果）
+function generatePrintContent(qrCodeImageBase64, htid, selectedSize, fillMode = 'compact') {
     // 1. 收集所有当前页面显示的表格数据（包括表头和工序行）
     const headerData = {
         businessUnit: $('#business-unit').text().trim(),
@@ -1701,7 +1742,7 @@ function generatePrintContent(qrCodeImageBase64, htid, selectedSize) {
                 isDataRow: true
             });
 
-            // 每条数据后面添加一个空白行（没有序号）
+            // 每条数据后面添加一个空白行（没有序号）—— 原有硬性要求，任何模式下都保留，不能去掉
             tableRows.push({
                 index: '', // 空白行没有序号
                 processName: '',
@@ -1716,13 +1757,12 @@ function generatePrintContent(qrCodeImageBase64, htid, selectedSize) {
         }
     });
 
-    // 4. 分页处理：根据纸张尺寸动态决定每页行数
-    let rowsPerPage = 12; // 默认
-    if (selectedSize === 'A4') {
-        rowsPerPage = 22; // A4竖版增加行数至 22 以铺满页面 (原16 + 追加6)
-    } else if (selectedSize === 'A5') {
-        rowsPerPage = 6;  // A5横版：每页保留 3 组数据+空白行 (共6行)
-    }
+    // 4. 分页处理：按纸张几何动态计算每页行数
+    //    （原为固定值 A4=22 / A5=6，现改为 calcRowsPerPage 按纸张高度/行高自动推导；
+    //      fillMode='fill' 时末页不足补空白行填满整页（原效果）；fillMode='compact'（默认）时不补行，
+    //      数据几行就打几行，页面不做填充）
+    const rowsPerPage = calcRowsPerPage(selectedSize);
+    console.log('打印尺寸 ' + selectedSize + ' 动态计算每页行数:', rowsPerPage, '页面填充模式:', fillMode);
 
     const totalPages = Math.ceil(tableRows.length / rowsPerPage);
     const printPages = [];
@@ -1758,8 +1798,8 @@ function generatePrintContent(qrCodeImageBase64, htid, selectedSize) {
         const endIndex = Math.min(startIndex + rowsPerPage, tableRows.length);
         const pageRows = tableRows.slice(startIndex, endIndex);
 
-        // 如果最后一页不足rowsPerPage行，补充空白行
-        if (pageIndex === totalPages - 1 && pageRows.length < rowsPerPage) {
+        // 如果最后一页不足rowsPerPage行，补充空白行（仅"铺满页面"模式；"不铺满"模式保持数据行原样）
+        if (fillMode === 'fill' && pageIndex === totalPages - 1 && pageRows.length < rowsPerPage) {
             const remainingRows = rowsPerPage - pageRows.length;
             for (let i = 0; i < remainingRows; i++) {
                 pageRows.push({
